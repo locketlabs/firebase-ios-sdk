@@ -131,7 +131,7 @@ typedef void (^RCNDBLoadCompletion)(BOOL success,
                          bundleIdentifier:(NSString *)bundleIdentifier
                                      rows:(NSArray<NSArray *> *)rows
                                fromSource:(RCNDBSource)source
-                                     eTag:(nullable NSString *)eTag
+                                     eTag:(NSString *)eTag
                         completionHandler:(RCNDBCompletion)handler;
 
 - (BOOL)hasFetchedValidator:(NSString *)eTag

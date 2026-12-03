@@ -56,9 +56,9 @@ typedef NS_ENUM(NSInteger, RCNDBSource) {
 
 - (void)updateConfigContentWithResponse:(NSDictionary *)response
                            forNamespace:(NSString *)FIRNamespace
-                                   eTag:(nullable NSString *)eTag;
+                                   eTag:(NSString *)eTag;
 - (BOOL)activeValuesMatchFetchedForNamespace:(NSString *)FIRNamespace;
-- (BOOL)hasFetchedValidator:(nullable NSString *)eTag forNamespace:(NSString *)FIRNamespace;
+- (BOOL)hasFetchedValidator:(NSString *)eTag forNamespace:(NSString *)FIRNamespace;
 
 /// Copy from a given dictionary to one of the data source.
 /// @param fromDictionary The data to copy from.
