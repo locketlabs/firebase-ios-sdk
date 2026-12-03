@@ -16,6 +16,8 @@
 
 #import "FirebaseRemoteConfig/Sources/RCNConfigContent.h"
 
+#import <CommonCrypto/CommonDigest.h>
+
 #import "FirebaseRemoteConfig/Sources/Private/FIRRemoteConfig_Private.h"
 #import "FirebaseRemoteConfig/Sources/Public/FirebaseRemoteConfig/FIRRemoteConfig.h"
 #import "FirebaseRemoteConfig/Sources/RCNConfigConstants.h"
@@ -253,6 +255,31 @@ const NSTimeInterval kDatabaseLoadTimeoutSecs = 30.0;
 
 - (void)updateConfigContentWithResponse:(NSDictionary *)response
                            forNamespace:(NSString *)currentNamespace {
+  [self updateConfigContentWithResponse:response forNamespace:currentNamespace eTag:nil];
+}
+
+- (BOOL)activeValuesMatchFetchedForNamespace:(NSString *)FIRNamespace {
+  @synchronized(self) {
+    NSDictionary *active = _activeConfig[FIRNamespace];
+    NSDictionary *fetched = _fetchedConfig[FIRNamespace];
+    if (active.count != fetched.count) return NO;
+    for (NSString *key in fetched) {
+      FIRRemoteConfigValue *value = fetched[key];
+      if (![value.dataValue isEqualToData:[active[key] dataValue]]) return NO;
+    }
+    return YES;
+  }
+}
+
+- (BOOL)hasFetchedValidator:(NSString *)eTag forNamespace:(NSString *)FIRNamespace {
+  return [_DBManager hasFetchedValidator:eTag
+                        bundleIdentifier:_bundleIdentifier
+                               namespace:FIRNamespace];
+}
+
+- (void)updateConfigContentWithResponse:(NSDictionary *)response
+                           forNamespace:(NSString *)currentNamespace
+                                   eTag:(NSString *)eTag {
   // Make sure database load has completed.
   [self checkAndWaitForInitialDatabaseLoad];
   NSString *state = response[RCNFetchResponseKeyState];
@@ -273,7 +300,7 @@ const NSTimeInterval kDatabaseLoadTimeoutSecs = 30.0;
 
   /// Handle empty config state
   if ([state isEqualToString:RCNFetchResponseKeyStateEmptyConfig]) {
-    [self handleEmptyConfigStateForConfigNamespace:currentNamespace];
+    [self handleEmptyConfigStateForConfigNamespace:currentNamespace eTag:eTag];
     return;
   }
 
@@ -286,7 +313,8 @@ const NSTimeInterval kDatabaseLoadTimeoutSecs = 30.0;
   /// Handle update state
   if ([state isEqualToString:RCNFetchResponseKeyStateUpdate]) {
     [self handleUpdateStateForConfigNamespace:currentNamespace
-                                  withEntries:response[RCNFetchResponseKeyEntries]];
+                                  withEntries:response[RCNFetchResponseKeyEntries]
+                                         eTag:eTag];
     [self handleUpdatePersonalization:response[RCNFetchResponseKeyPersonalizationMetadata]];
     [self handleUpdateRolloutFetchedMetadata:response[RCNFetchResponseKeyRolloutMetadata]];
     return;
@@ -319,7 +347,8 @@ const NSTimeInterval kDatabaseLoadTimeoutSecs = 30.0;
   }
 }
 
-- (void)handleEmptyConfigStateForConfigNamespace:(NSString *)currentNamespace {
+- (void)handleEmptyConfigStateForConfigNamespace:(NSString *)currentNamespace
+                                            eTag:(NSString *)eTag {
   if (_fetchedConfig[currentNamespace]) {
     [_fetchedConfig[currentNamespace] removeAllObjects];
   } else {
@@ -328,20 +357,26 @@ const NSTimeInterval kDatabaseLoadTimeoutSecs = 30.0;
     // TODO: Add generics for all collection types.
     _fetchedConfig[currentNamespace] = [[NSMutableDictionary alloc] init];
   }
-  [_DBManager deleteRecordFromMainTableWithNamespace:currentNamespace
-                                    bundleIdentifier:_bundleIdentifier
-                                          fromSource:RCNDBSourceFetched];
+  [_DBManager replaceMainTableRowsWithNamespace:currentNamespace
+                               bundleIdentifier:_bundleIdentifier
+                                           rows:@[]
+                                     fromSource:RCNDBSourceFetched
+                                           eTag:eTag
+                              completionHandler:nil];
 }
 
 - (void)handleNoTemplateStateForConfigNamespace:(NSString *)currentNamespace {
   // Remove the namespace.
   [_fetchedConfig removeObjectForKey:currentNamespace];
-  [_DBManager deleteRecordFromMainTableWithNamespace:currentNamespace
-                                    bundleIdentifier:_bundleIdentifier
-                                          fromSource:RCNDBSourceFetched];
+  [_DBManager replaceMainTableRowsWithNamespace:currentNamespace
+                               bundleIdentifier:_bundleIdentifier
+                                           rows:@[]
+                                     fromSource:RCNDBSourceFetched
+                              completionHandler:nil];
 }
 - (void)handleUpdateStateForConfigNamespace:(NSString *)currentNamespace
-                                withEntries:(NSDictionary *)entries {
+                                withEntries:(NSDictionary *)entries
+                                       eTag:(NSString *)eTag {
   FIRLogDebug(kFIRLoggerRemoteConfig, @"I-RCN000058", @"Update config in DB for namespace:%@",
               currentNamespace);
   // A missing `entries` is a valid empty config; only a present value with the wrong type is
@@ -383,6 +418,7 @@ const NSTimeInterval kDatabaseLoadTimeoutSecs = 30.0;
                                bundleIdentifier:_bundleIdentifier
                                            rows:rows
                                      fromSource:RCNDBSourceFetched
+                                           eTag:eTag
                               completionHandler:nil];
 }
 
@@ -416,6 +452,50 @@ const NSTimeInterval kDatabaseLoadTimeoutSecs = 30.0;
   [_DBManager insertOrUpdateRolloutTableWithKey:@RCNRolloutTableKeyFetchedMetadata
                                           value:metadata
                               completionHandler:nil];
+}
+
+// Frame every UTF-8 key and raw value with its byte length. Ordering is independent of the
+// dictionary's insertion order. No parameter names or values leave this method.
+static NSString *RCNContentDigest(NSDictionary<NSString *, FIRRemoteConfigValue *> *values) {
+  CC_SHA256_CTX context;
+  CC_SHA256_Init(&context);
+  NSArray *keys =
+      [[values allKeys] sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        return [a compare:b options:NSLiteralSearch];
+      }];
+  for (NSString *key in keys) {
+    for (NSData *part in @[ [key dataUsingEncoding:NSUTF8StringEncoding], values[key].dataValue ]) {
+      uint64_t length = CFSwapInt64HostToBig((uint64_t)part.length);
+      CC_SHA256_Update(&context, &length, sizeof(length));
+      CC_SHA256_Update(&context, part.bytes, (CC_LONG)part.length);
+    }
+  }
+  unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+  CC_SHA256_Final(digest, &context);
+  NSMutableString *result = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+  for (NSUInteger i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+    [result appendFormat:@"%02x", digest[i]];
+  }
+  return result;
+}
+
+- (NSDictionary<NSString *, id> *)diagnosticsForNamespace:(NSString *)FIRNamespace {
+  if (dispatch_group_wait(_dispatch_group, DISPATCH_TIME_NOW) != 0) {
+    return @{@"initial_read_finished" : @NO};
+  }
+  NSDictionary *active;
+  NSDictionary *fetched;
+  @synchronized(self) {
+    active = [_activeConfig[FIRNamespace] copy];
+    fetched = [_fetchedConfig[FIRNamespace] copy];
+  }
+  return @{
+    @"initial_read_finished" : @YES,
+    @"active_count" : @(active.count),
+    @"fetched_count" : @(fetched.count),
+    @"active_digest" : active ? RCNContentDigest(active) : @"absent",
+    @"fetched_digest" : fetched ? RCNContentDigest(fetched) : @"absent"
+  };
 }
 
 #pragma mark - getter/setter

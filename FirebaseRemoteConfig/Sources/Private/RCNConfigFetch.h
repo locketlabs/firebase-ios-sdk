@@ -37,6 +37,13 @@ typedef void (^RCNConfigFetchCompletion)(FIRRemoteConfigFetchStatus status,
 
 @interface RCNConfigFetch : NSObject
 
+/// Process-local observations of the most recent completed HTTP request, read on the config queue.
+@property(nonatomic, readonly) NSUInteger responseSequence;
+@property(nonatomic, readonly) BOOL receivedFullTemplate;
+@property(nonatomic, readonly) BOOL responseWasConditional;
+@property(nonatomic, readonly) NSInteger responseStatus;
+@property(nonatomic, readonly, copy, nullable) NSString *responseState;
+
 - (instancetype)init NS_UNAVAILABLE;
 
 /// Designated initializer

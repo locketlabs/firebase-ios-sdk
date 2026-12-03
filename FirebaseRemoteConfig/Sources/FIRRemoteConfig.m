@@ -425,11 +425,12 @@ typedef void (^FIRRemoteConfigActivateChangeCompletion)(BOOL changed, NSError *_
     }
     // Check if the last fetched config has already been activated. Fetches with no data change are
     // ignored.
-    // An empty fetched config never activates on a template version mismatch alone, so a lost
-    // fetched table can't replace the active values with nothing.
-    BOOL hasFetchedConfig =
-        [strongSelf->_configContent.fetchedConfig[strongSelf->_FIRNamespace] count] > 0;
-    if (![strongSelf->_settings shouldActivateFetchedConfig:hasFetchedConfig]) {
+    // Until this process has accepted a full response, apply only a verified persisted fetch.
+    // A clock correction or interrupted write can leave newer timestamps beside old rows.
+    if (![strongSelf->_settings shouldActivateFetchedConfig] ||
+        (!strongSelf->_configFetch.receivedFullTemplate &&
+         ![strongSelf->_configContent hasFetchedValidator:strongSelf->_settings.lastETag
+                                             forNamespace:strongSelf->_FIRNamespace])) {
       FIRLogDebug(kFIRLoggerRemoteConfig, @"I-RCN000069",
                   @"Most recently fetched config is already activated.");
       if (completion) {
@@ -590,6 +591,42 @@ typedef void (^FIRRemoteConfigActivateChangeCompletion)(BOOL changed, NSError *_
     fetchTime = [NSDate dateWithTimeIntervalSince1970:lastFetchTime];
   });
   return fetchTime;
+}
+
+static NSString *RCNDiagnosticVersion(NSString *version) {
+  NSCharacterSet *invalid =
+      [[NSCharacterSet characterSetWithCharactersInString:@"0123456789"] invertedSet];
+  if (![version isKindOfClass:[NSString class]] || version.length == 0 || version.length > 20 ||
+      [version rangeOfCharacterFromSet:invalid].location != NSNotFound) {
+    return @"unknown";
+  }
+  return version;
+}
+
+- (NSDictionary<NSString *, id> *)diagnosticSnapshot {
+  __block NSDictionary *result;
+  dispatch_sync(_queue, ^{
+    NSMutableDictionary *state =
+        [[self->_configContent diagnosticsForNamespace:self->_FIRNamespace] mutableCopy];
+    [state addEntriesFromDictionary:@{
+      @"active_template_version" : RCNDiagnosticVersion(self->_settings.lastActiveTemplateVersion),
+      @"fetched_template_version" :
+          RCNDiagnosticVersion(self->_settings.lastFetchedTemplateVersion),
+      @"last_apply_time" : @(self->_settings.lastApplyTimeInterval),
+      @"last_etag_update_time" : @(self->_settings.lastETagUpdateTime),
+      @"last_fetch_time" : @(self->_settings.lastFetchTimeInterval),
+      @"has_etag" : @(self->_settings.lastETag.length > 0),
+      @"stored_etag_matches" : @([self->_configContent hasFetchedValidator:self->_settings.lastETag
+                                                              forNamespace:self->_FIRNamespace]),
+      @"received_full_template" : @(self->_configFetch.receivedFullTemplate),
+      @"response_was_conditional" : @(self->_configFetch.responseWasConditional),
+      @"response_sequence" : @(self->_configFetch.responseSequence),
+      @"response_status" : @(self->_configFetch.responseStatus),
+      @"response_state" : self->_configFetch.responseState ?: @"none"
+    }];
+    result = [state copy];
+  });
+  return result;
 }
 
 - (FIRRemoteConfigFetchStatus)lastFetchStatus {

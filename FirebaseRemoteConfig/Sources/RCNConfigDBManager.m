@@ -303,9 +303,23 @@ static NSArray *RemoteConfigMetadataTableColumnsInOrder(void) {
   static const char *createTableRollout = "create TABLE IF NOT EXISTS " RCNTableNameRollout
                                           " (_id INTEGER PRIMARY KEY, key TEXT, value BLOB)";
 
-  return [self executeQuery:createTableMain] && [self executeQuery:createTableMainActive] &&
-         [self executeQuery:createTableMainDefault] && [self executeQuery:createTableMetadata] &&
-         [self executeQuery:createTableExperiment] &&
+  static const char *createValidators =
+      "CREATE TABLE IF NOT EXISTS fetched_validators (bundle_identifier TEXT NOT NULL, "
+      "namespace TEXT NOT NULL, etag TEXT NOT NULL, PRIMARY KEY(bundle_identifier, namespace))";
+
+  static const char *invalidateOnDelete =
+      "CREATE TRIGGER IF NOT EXISTS invalidate_fetched_delete AFTER DELETE ON main BEGIN "
+      "DELETE FROM fetched_validators WHERE bundle_identifier=OLD.bundle_identifier AND "
+      "namespace=OLD.namespace; END";
+  static const char *invalidateOnInsert =
+      "CREATE TRIGGER IF NOT EXISTS invalidate_fetched_insert AFTER INSERT ON main BEGIN "
+      "DELETE FROM fetched_validators WHERE bundle_identifier=NEW.bundle_identifier AND "
+      "namespace=NEW.namespace; END";
+
+  return [self executeQuery:createValidators] && [self executeQuery:createTableMain] &&
+         [self executeQuery:invalidateOnDelete] && [self executeQuery:invalidateOnInsert] &&
+         [self executeQuery:createTableMainActive] && [self executeQuery:createTableMainDefault] &&
+         [self executeQuery:createTableMetadata] && [self executeQuery:createTableExperiment] &&
          [self executeQuery:createTablePersonalization] && [self executeQuery:createTableRollout];
 }
 
@@ -1113,6 +1127,20 @@ static NSArray *RemoteConfigMetadataTableColumnsInOrder(void) {
                                      rows:(NSArray<NSArray *> *)rows
                                fromSource:(RCNDBSource)source
                         completionHandler:(RCNDBCompletion)handler {
+  [self replaceMainTableRowsWithNamespace:namespace_p
+                         bundleIdentifier:bundleIdentifier
+                                     rows:rows
+                               fromSource:source
+                                     eTag:nil
+                        completionHandler:handler];
+}
+
+- (void)replaceMainTableRowsWithNamespace:(NSString *)namespace_p
+                         bundleIdentifier:(NSString *)bundleIdentifier
+                                     rows:(NSArray<NSArray *> *)rows
+                               fromSource:(RCNDBSource)source
+                                     eTag:(NSString *)eTag
+                        completionHandler:(RCNDBCompletion)handler {
   NSArray<NSArray *> *rowsCopy = [rows copy];
   __weak RCNConfigDBManager *weakSelf = self;
   dispatch_async(_databaseOperationQueue, ^{
@@ -1120,7 +1148,8 @@ static NSArray *RemoteConfigMetadataTableColumnsInOrder(void) {
     BOOL success = strongSelf && [strongSelf replaceMainTableRowsWithNamespace:namespace_p
                                                               bundleIdentifier:bundleIdentifier
                                                                           rows:rowsCopy
-                                                                    fromSource:source];
+                                                                    fromSource:source
+                                                                          eTag:eTag];
     if (handler) {
       dispatch_async(dispatch_get_main_queue(), ^{
         handler(success, nil);
@@ -1132,7 +1161,8 @@ static NSArray *RemoteConfigMetadataTableColumnsInOrder(void) {
 - (BOOL)replaceMainTableRowsWithNamespace:(NSString *)namespace_p
                          bundleIdentifier:(NSString *)bundleIdentifier
                                      rows:(NSArray<NSArray *> *)rows
-                               fromSource:(RCNDBSource)source {
+                               fromSource:(RCNDBSource)source
+                                     eTag:(NSString *)eTag {
   RCN_MUST_NOT_BE_MAIN_THREAD();
   if (!namespace_p || !bundleIdentifier) {
     return NO;
@@ -1156,6 +1186,18 @@ static NSArray *RemoteConfigMetadataTableColumnsInOrder(void) {
     }
     success = [self insertMainTableWithValues:row fromSource:source];
   }
+  if (success && source == RCNDBSourceFetched) {
+    if (eTag.length) {
+      success = [self executeQuery:"INSERT OR REPLACE INTO fetched_validators "
+                                   "(bundle_identifier, namespace, etag) VALUES (?, ?, ?)"
+                        withParams:@[ bundleIdentifier, namespace_p, eTag ]];
+    } else {
+      success =
+          [self executeQuery:
+                    "DELETE FROM fetched_validators WHERE bundle_identifier = ? AND namespace = ?"
+                  withParams:@[ bundleIdentifier, namespace_p ]];
+    }
+  }
   if (success && [self executeQuery:"COMMIT TRANSACTION"]) {
     return YES;
   }
@@ -1164,6 +1206,24 @@ static NSArray *RemoteConfigMetadataTableColumnsInOrder(void) {
               namespace_p);
   [self executeQuery:"ROLLBACK TRANSACTION"];
   return NO;
+}
+
+- (BOOL)hasFetchedValidator:(NSString *)eTag
+           bundleIdentifier:(NSString *)bundleIdentifier
+                  namespace:(NSString *)namespace_p {
+  if (!eTag.length || !bundleIdentifier || !namespace_p) return NO;
+  __block BOOL matches = NO;
+  dispatch_sync(_databaseOperationQueue, ^{
+    sqlite3_stmt *statement =
+        [self prepareSQL:"SELECT 1 FROM fetched_validators WHERE "
+                         "bundle_identifier = ? AND namespace = ? AND etag = ?"];
+    if (statement && [self bindStringsToStatement:statement
+                                      stringArray:@[ bundleIdentifier, namespace_p, eTag ]]) {
+      matches = sqlite3_step(statement) == SQLITE_ROW;
+      sqlite3_finalize(statement);
+    }
+  });
+  return matches;
 }
 
 - (NSInteger)duplicateMainTableRowCountWithNamespace:(NSString *)namespace_p

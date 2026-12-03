@@ -54,6 +54,12 @@ typedef NS_ENUM(NSInteger, RCNDBSource) {
 - (void)updateConfigContentWithResponse:(NSDictionary *)response
                            forNamespace:(NSString *)FIRNamespace;
 
+- (void)updateConfigContentWithResponse:(NSDictionary *)response
+                           forNamespace:(NSString *)FIRNamespace
+                                   eTag:(nullable NSString *)eTag;
+- (BOOL)activeValuesMatchFetchedForNamespace:(NSString *)FIRNamespace;
+- (BOOL)hasFetchedValidator:(nullable NSString *)eTag forNamespace:(NSString *)FIRNamespace;
+
 /// Copy from a given dictionary to one of the data source.
 /// @param fromDictionary The data to copy from.
 /// @param source       The data source to copy to(pending/active/default).
@@ -73,5 +79,8 @@ typedef NS_ENUM(NSInteger, RCNDBSource) {
 /// Returns the updated parameters between fetched and active config.
 - (void)getConfigUpdateForNamespace:(NSString *)FIRNamespace
                   completionHandler:(void (^)(FIRRemoteConfigUpdate *update))completionHandler;
+
+/// Content fingerprints and counts from the two in-memory layers. Never waits for initial I/O.
+- (NSDictionary<NSString *, id> *)diagnosticsForNamespace:(NSString *)FIRNamespace;
 
 @end

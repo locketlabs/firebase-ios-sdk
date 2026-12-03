@@ -1037,6 +1037,30 @@
                  0);
 }
 
+- (void)testFetchedValidatorCommitsWithRowsAndIsInvalidatedByLegacyWrites {
+  NSString *bundle = [NSBundle mainBundle].bundleIdentifier;
+  NSString *ns = @"validator_namespace";
+  NSArray *row = @[ bundle, ns, @"key", [self dataFromString:@"old"] ];
+  [_DBManager replaceMainTableRowsWithNamespace:ns
+                               bundleIdentifier:bundle
+                                           rows:@[ row ]
+                                     fromSource:RCNDBSourceFetched
+                                           eTag:@"one"
+                              completionHandler:nil];
+  XCTAssertTrue([_DBManager hasFetchedValidator:@"one" bundleIdentifier:bundle namespace:ns]);
+  [_DBManager replaceMainTableRowsWithNamespace:ns
+                               bundleIdentifier:bundle
+                                           rows:@[ @[ bundle, ns ] ]
+                                     fromSource:RCNDBSourceFetched
+                                           eTag:@"two"
+                              completionHandler:nil];
+  XCTAssertTrue([_DBManager hasFetchedValidator:@"one" bundleIdentifier:bundle namespace:ns]);
+  XCTAssertFalse([_DBManager hasFetchedValidator:@"two" bundleIdentifier:bundle namespace:ns]);
+  XCTAssertEqualObjects([[self loadFetchedAndActiveConfig][0][ns][@"key"] stringValue], @"old");
+  [_DBManager insertMainTableWithValues:row fromSource:RCNDBSourceFetched completionHandler:nil];
+  XCTAssertFalse([_DBManager hasFetchedValidator:@"one" bundleIdentifier:bundle namespace:ns]);
+}
+
 - (void)testFailedReplaceRollsBackAndKeepsPreviousRows {
   NSString *bundleIdentifier = [NSBundle mainBundle].bundleIdentifier;
   NSString *namespace_p = @"rollback_namespace";

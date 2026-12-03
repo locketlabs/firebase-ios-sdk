@@ -406,16 +406,29 @@ typedef NS_ENUM(NSInteger, RCNTestRCInstance) {
   XCTAssertNil([task.originalRequest valueForHTTPHeaderField:@"if-none-match"]);
 
   [content updateConfigContentWithResponse:@{@"state" : @"UPDATE", @"entries" : @{@"k" : @"v"}}
-                              forNamespace:_fullyQualifiedNamespace];
+                              forNamespace:_fullyQualifiedNamespace
+                                      eTag:@"etag1"];
+  task = [fetch URLSessionDataTaskWithContent:[NSData data]
+                              fetchTypeHeader:@"Base/1"
+                            completionHandler:noop];
+  // A verified fetched namespace alone cannot repair independently restored active rows.
+  XCTAssertNil([task.originalRequest valueForHTTPHeaderField:@"if-none-match"]);
+  [content copyFromDictionary:content.fetchedConfig
+                     toSource:RCNDBSourceActive
+                 forNamespace:_fullyQualifiedNamespace];
   task = [fetch URLSessionDataTaskWithContent:[NSData data]
                               fetchTypeHeader:@"Base/1"
                             completionHandler:noop];
   XCTAssertEqualObjects([task.originalRequest valueForHTTPHeaderField:@"if-none-match"], @"etag1");
+  _settings.lastETag = @"unrelated";
+  task = [fetch URLSessionDataTaskWithContent:[NSData data]
+                              fetchTypeHeader:@"Base/1"
+                            completionHandler:noop];
+  XCTAssertNil([task.originalRequest valueForHTTPHeaderField:@"if-none-match"]);
 }
 
-// #15764: an in-session NO_CHANGE/EMPTY_CONFIG leaves an empty (non-nil) namespace entry,
-// so if-none-match must still be sent.
-- (void)testIfNoneMatchHeaderSentAfterNoChangeOrEmptyConfig {
+// An empty namespace without a committed validator cannot validate a conditional request.
+- (void)testEmptyUpdateCanValidateButNoChangeCannotEstablishAValidator {
   RCNConfigFetcherCompletion noop = ^(NSData *data, NSURLResponse *response, NSError *error) {
   };
   for (NSString *state in @[ @"NO_CHANGE", @"EMPTY_CONFIG" ]) {
@@ -430,13 +443,15 @@ typedef NS_ENUM(NSInteger, RCNTestRCInstance) {
                                                             options:[self secondAppOptions]];
     _settings.lastETag = @"etag1";
     [content updateConfigContentWithResponse:@{@"state" : state}
-                                forNamespace:_fullyQualifiedNamespace];
+                                forNamespace:_fullyQualifiedNamespace
+                                        eTag:@"etag1"];
 
     NSURLSessionDataTask *task = [fetch URLSessionDataTaskWithContent:[NSData data]
                                                       fetchTypeHeader:@"Base/1"
                                                     completionHandler:noop];
-    XCTAssertEqualObjects([task.originalRequest valueForHTTPHeaderField:@"if-none-match"], @"etag1",
-                          @"state: %@", state);
+    NSString *expected = [state isEqualToString:@"EMPTY_CONFIG"] ? @"etag1" : nil;
+    XCTAssertEqualObjects([task.originalRequest valueForHTTPHeaderField:@"if-none-match"],
+                          expected);
   }
 }
 
@@ -1428,9 +1443,13 @@ typedef NS_ENUM(NSInteger, RCNTestRCInstance) {
 static NSString *UTCToLocal(NSString *utcTime) {
   // Create a UTC dateFormatter.
   NSDateFormatter *dateFormatter = [[NSDateFormatter alloc] init];
+  dateFormatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
   [dateFormatter setDateFormat:@"yyyy-MM-dd HH:mm:ss"];
   [dateFormatter setTimeZone:[NSTimeZone timeZoneWithAbbreviation:@"UTC"]];
   NSDate *date = [dateFormatter dateFromString:utcTime];
+  // The input fixture has a fixed format; the SDK renders the result in the device locale.
+  dateFormatter = [[NSDateFormatter alloc] init];
+  [dateFormatter setDateFormat:@"yyyy-MM-dd HH:mm:ss"];
   [dateFormatter setTimeZone:[NSTimeZone localTimeZone]];
   return [dateFormatter stringFromDate:date];
 }
@@ -2672,24 +2691,44 @@ static NSString *UTCToLocal(NSString *utcTime) {
   }];
   XCTAssertTrue(changed);
   XCTAssertEqualObjects(_configInstances[i][@"key1-2"].stringValue, @"value1-2");
-  XCTAssertLessThanOrEqual(_settings.lastApplyTimeInterval,
-                           [[NSDate date] timeIntervalSince1970]);
+  XCTAssertLessThanOrEqual(_settings.lastApplyTimeInterval, [[NSDate date] timeIntervalSince1970]);
   // Once activated with a sane apply time, the same fetch isn't activated again.
   XCTAssertFalse([self activateSecondApp]);
 }
 
-- (void)testTemplateVersionMismatchActivatesEvenWhenTimestampsSayApplied {
+- (void)testDiagnosticsIdentifyActivatedContentWithoutReturningParameterValues {
   int i = RCNTestRCInstanceSecondApp;
+  XCTAssertTrue([self fetchThenActivateSecondAppAfter:nil]);
+  NSDictionary *snapshot = [_configInstances[i] diagnosticSnapshot];
+  XCTAssertEqualObjects(snapshot[@"initial_read_finished"], @YES);
+  XCTAssertEqualObjects(snapshot[@"fetched_digest"], snapshot[@"active_digest"]);
+  XCTAssertEqual([snapshot[@"fetched_digest"] length], 64U);
+  XCTAssertEqualObjects(snapshot[@"fetched_count"], snapshot[@"active_count"]);
+  XCTAssertGreaterThan([snapshot[@"response_sequence"] integerValue], 0);
+  XCTAssertFalse([[snapshot description] containsString:@"value1-2"]);
+}
+
+- (void)testUnverifiedPersistedRowsCannotActivateAfterClockCorrection {
+  BOOL changed = [self fetchThenActivateSecondAppAfter:^{
+    RCNConfigFetch *fetch =
+        [self->_configInstances[RCNTestRCInstanceSecondApp] valueForKey:@"_configFetch"];
+    // Simulate restart with rows surviving from a different fetch than the metadata.
+    [fetch setValue:@NO forKey:@"receivedFullTemplate"];
+    self->_settings.lastETag = @"different";
+    self->_settings.lastApplyTimeInterval = [[NSDate date] timeIntervalSince1970] + 3600;
+  }];
+  XCTAssertFalse(changed);
+}
+
+- (void)testCachedOlderFetchedVersionCannotReplaceNewerActiveVersion {
   BOOL changed = [self fetchThenActivateSecondAppAfter:^{
     self->_settings.lastETagUpdateTime = 100;
     self->_settings.lastApplyTimeInterval = 200;
-    self->_settings.lastFetchedTemplateVersion = @"7";
-    self->_settings.lastActiveTemplateVersion = @"6";
+    self->_settings.lastFetchedTemplateVersion = @"6";
+    self->_settings.lastActiveTemplateVersion = @"7";
   }];
-  XCTAssertTrue(changed);
-  XCTAssertEqualObjects(_configInstances[i][@"key1-2"].stringValue, @"value1-2");
+  XCTAssertFalse(changed);
   XCTAssertEqualObjects(_settings.lastActiveTemplateVersion, @"7");
-  XCTAssertFalse([self activateSecondApp]);
 }
 
 - (void)testMatchingTemplateVersionsAndAppliedTimestampsDoNotActivate {

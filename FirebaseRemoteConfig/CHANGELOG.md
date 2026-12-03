@@ -2,12 +2,11 @@
 - [fixed] Fixed an issue where Remote Config returns empty data after device
   restore if the app was opened with an SDK version older than 12.6.0 before
   upgrading. (#15764)
-- [fixed] `activate` no longer stays pinned to an old config when the last
-  apply time is later than the device clock, or when the fetched template
-  version differs from the active one.
-- [fixed] The realtime stream no longer opens when the app launches in the
-  background, for example for a silent push. It opens once the app enters the
-  foreground. (#15737)
+- [fixed] Replace each namespace's parameter rows atomically. A previously applied fetch
+  cannot replace the active configuration solely because its version metadata differs.
+- [fixed] Only send a conditional fetch when its validator matches the persisted parameter rows.
+- [fixed] The realtime stream stays closed after a background launch until foreground entry. (#15737)
+- [added] Read-only fetch and activation diagnostics for a namespace.
 
 # 13.2.0
 - [fixed] Fixed a crash when copying a `RemoteConfigValue` (`FIRRemoteConfigValue`).

@@ -125,6 +125,19 @@ typedef void (^RCNDBLoadCompletion)(BOOL success,
                                fromSource:(RCNDBSource)source
                         completionHandler:(RCNDBCompletion)handler;
 
+/// The validator is committed in the same transaction as the fetched namespace. A nil validator
+/// invalidates any previous one.
+- (void)replaceMainTableRowsWithNamespace:(NSString *)namespace_p
+                         bundleIdentifier:(NSString *)bundleIdentifier
+                                     rows:(NSArray<NSArray *> *)rows
+                               fromSource:(RCNDBSource)source
+                                     eTag:(nullable NSString *)eTag
+                        completionHandler:(RCNDBCompletion)handler;
+
+- (BOOL)hasFetchedValidator:(NSString *)eTag
+           bundleIdentifier:(NSString *)bundleIdentifier
+                  namespace:(NSString *)namespace_p;
+
 /// Returns the number of surplus rows in a main config table for the given namespace: for each
 /// key stored more than once, every row except the newest one counts. A healthy table returns 0.
 /// Runs synchronously on the database queue, so don't call it from that queue.

@@ -203,6 +203,12 @@ NS_SWIFT_NAME(RemoteConfigUpdate)
 /// Remote Config instance.
 NS_SWIFT_NAME(RemoteConfig)
 @interface FIRRemoteConfig : NSObject <NSFastEnumeration>
+
+/// Read-only diagnostic state for the current namespace. Includes parameter counts and SHA-256
+/// fingerprints, version metadata, device-clock timestamps and the last HTTP result. Calling this
+/// computes fingerprints on the SDK queue; reserve it for sampled diagnostics off the main thread.
+- (nonnull NSDictionary<NSString *, id> *)diagnosticSnapshot NS_SWIFT_NAME(diagnosticSnapshot());
+
 /// Last successful fetch completion time.
 @property(nonatomic, readonly, strong, nullable) NSDate *lastFetchTime;
 /// Last fetch status. The status can be any enumerated value from `RemoteConfigFetchStatus`.

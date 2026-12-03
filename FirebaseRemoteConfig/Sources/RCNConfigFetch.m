@@ -425,6 +425,7 @@ static NSInteger const kRCNFetchResponseHTTPStatusCodeGatewayTimeout = 504;
 
   FIRLogDebug(kFIRLoggerRemoteConfig, @"I-RCN000040", @"Start config fetch.");
   __weak RCNConfigFetch *weakSelf = self;
+  __block BOOL sentValidator = NO;
   RCNConfigFetcherCompletion fetcherCompletion = ^(NSData *data, NSURLResponse *response,
                                                    NSError *error) {
     FIRLogDebug(kFIRLoggerRemoteConfig, @"I-RCN000050",
@@ -446,6 +447,10 @@ static NSInteger const kRCNFetchResponseHTTPStatusCodeGatewayTimeout = 504;
       }
 
       NSInteger statusCode = [((NSHTTPURLResponse *)response) statusCode];
+      strongSelf->_responseSequence++;
+      strongSelf->_responseWasConditional = sentValidator;
+      strongSelf->_responseStatus = statusCode;
+      strongSelf->_responseState = nil;
 
       if (error || (statusCode != kRCNFetchResponseHTTPStatusCodeOK)) {
         // Update metadata about fetch failure.
@@ -605,11 +610,26 @@ static NSInteger const kRCNFetchResponseHTTPStatusCodeGatewayTimeout = 504;
                               updateCompletionHandler:updateCompletionHandler];
       }
 
+      NSString *latestETag =
+          [(NSHTTPURLResponse *)response valueForHTTPHeaderField:kETagHeaderName];
       // Add the fetched config to the database.
       if (fetchedConfig) {
+        NSString *state = fetchedConfig[RCNFetchResponseKeyState];
+        NSArray *knownStates = @[
+          RCNFetchResponseKeyStateUpdate, RCNFetchResponseKeyStateNoChange,
+          RCNFetchResponseKeyStateNoTemplate, RCNFetchResponseKeyStateEmptyConfig
+        ];
+        strongSelf->_responseState =
+            state && [knownStates containsObject:state] ? [state copy] : @"unknown";
         // Update config content to cache and DB.
         [strongSelf->_content updateConfigContentWithResponse:fetchedConfig
-                                                 forNamespace:strongSelf->_FIRNamespace];
+                                                 forNamespace:strongSelf->_FIRNamespace
+                                                         eTag:latestETag];
+        if ([state isEqualToString:RCNFetchResponseKeyStateUpdate] ||
+            [state isEqualToString:RCNFetchResponseKeyStateEmptyConfig] ||
+            [state isEqualToString:RCNFetchResponseKeyStateNoTemplate]) {
+          strongSelf->_receivedFullTemplate = YES;
+        }
         // Update experiments only for 3p namespace
         NSString *namespace = [strongSelf->_FIRNamespace
             substringToIndex:[strongSelf->_FIRNamespace rangeOfString:@":"].location];
@@ -619,20 +639,23 @@ static NSInteger const kRCNFetchResponseHTTPStatusCodeGatewayTimeout = 504;
         }
 
         @synchronized(strongSelf) {
-          strongSelf->_templateVersionNumber = [strongSelf getTemplateVersionNumber:fetchedConfig];
+          strongSelf->_templateVersionNumber =
+              [state isEqualToString:RCNFetchResponseKeyStateNoChange] &&
+                      !fetchedConfig[RCNFetchResponseKeyTemplateVersion]
+                  ? strongSelf->_settings.lastFetchedTemplateVersion
+                  : [strongSelf getTemplateVersionNumber:fetchedConfig];
         }
       } else {
         FIRLogDebug(kFIRLoggerRemoteConfig, @"I-RCN000063",
                     @"Empty response with no fetched config.");
       }
 
-      // We had a successful fetch. Update the current eTag in settings if different, or if the
-      // server sent a full UPDATE, so that activate applies the new values (#15764).
-      NSString *latestETag = ((NSHTTPURLResponse *)response).allHeaderFields[kETagHeaderName];
-      BOOL isUpdate =
-          [fetchedConfig[RCNFetchResponseKeyState] isEqualToString:RCNFetchResponseKeyStateUpdate];
-      if (!strongSelf->_settings.lastETag ||
-          !([strongSelf->_settings.lastETag isEqualToString:latestETag]) || isUpdate) {
+      // An authoritative replacement must be activatable even when its validator is unchanged.
+      // A no-change response carries no content and cannot advance the activation timestamp.
+      NSString *state = fetchedConfig[RCNFetchResponseKeyState];
+      if ([state isEqualToString:RCNFetchResponseKeyStateUpdate] ||
+          [state isEqualToString:RCNFetchResponseKeyStateEmptyConfig] ||
+          [state isEqualToString:RCNFetchResponseKeyStateNoTemplate]) {
         strongSelf->_settings.lastETag = latestETag;
       }
       // Compute config update after successful fetch
@@ -660,6 +683,8 @@ static NSInteger const kRCNFetchResponseHTTPStatusCodeGatewayTimeout = 504;
   NSURLSessionDataTask *dataTask = [self URLSessionDataTaskWithContent:compressedContent
                                                        fetchTypeHeader:fetchTypeHeader
                                                      completionHandler:fetcherCompletion];
+  sentValidator =
+      [dataTask.originalRequest valueForHTTPHeaderField:kIfNoneMatchETagHeaderName] != nil;
   [dataTask resume];
 }
 
@@ -723,8 +748,12 @@ static NSInteger const kRCNFetchResponseHTTPStatusCodeGatewayTimeout = 504;
   // no fetched config locally (e.g. after a device restore the DB can be empty while
   // the ETag survives in user defaults), so the server returns the full template (#15764).
   NSDictionary *fetchedForNamespace = _content.fetchedConfig[_FIRNamespace];
-  if (_settings.lastETag && fetchedForNamespace != nil) {
-    [URLRequest setValue:_settings.lastETag forHTTPHeaderField:kIfNoneMatchETagHeaderName];
+  NSString *eTag = _settings.lastETag;
+  // If activation metadata survived a failed active-table write, a no-change response would
+  // otherwise preserve stale active rows. A full response makes the new values activatable.
+  if (fetchedForNamespace && [_content hasFetchedValidator:eTag forNamespace:_FIRNamespace] &&
+      [_content activeValuesMatchFetchedForNamespace:_FIRNamespace]) {
+    [URLRequest setValue:eTag forHTTPHeaderField:kIfNoneMatchETagHeaderName];
   }
   [URLRequest setHTTPBody:content];
 
