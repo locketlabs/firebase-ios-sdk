@@ -109,6 +109,14 @@ static const int kRCNExponentialBackoffMaximumInterval = 60 * 60 * 4;  // 4 hour
 }
 
 #pragma mark - read from / update userDefaults
+- (NSString *)lastFetchedDigest {
+  return _userDefaultsManager.lastFetchedDigest;
+}
+
+- (void)setLastFetchedDigest:(NSString *)digest {
+  _userDefaultsManager.lastFetchedDigest = digest;
+}
+
 - (NSString *)lastETag {
   return [_userDefaultsManager lastETag];
 }
@@ -354,9 +362,11 @@ static const int kRCNExponentialBackoffMaximumInterval = 60 * 60 * 4;  // 4 hour
   [_userDefaultsManager setLastActiveTemplateVersion:_lastActiveTemplateVersion];
 }
 
-- (BOOL)shouldActivateFetchedConfig {
+- (BOOL)shouldActivateFetchedConfigAfterFullResponse:(BOOL)receivedFullResponse {
   NSTimeInterval applied = self.lastApplyTimeInterval;
   if (applied > [[NSDate date] timeIntervalSince1970]) {
+    // A fresh response can recover a clock that moved backwards. Restored rows alone cannot.
+    if (!receivedFullResponse) return NO;
     applied = 0;
   }
   return self.lastETagUpdateTime > 0 && self.lastETagUpdateTime > applied;

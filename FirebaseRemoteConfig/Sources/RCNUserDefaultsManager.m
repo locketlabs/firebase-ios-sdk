@@ -102,6 +102,17 @@ static NSString *const kRCNUserDefaultsKeyCustomSignals = @"customSignals";
 
 #pragma mark Public properties.
 
+- (NSString *)lastFetchedDigest {
+  return [self instanceUserDefaults][@"lastFetchedDigest"];
+}
+
+- (void)setLastFetchedDigest:(NSString *)digest {
+  NSString *value = digest ?: @"";
+  if (![value isEqualToString:self.lastFetchedDigest]) {
+    [self setInstanceUserDefaultsValue:value forKey:@"lastFetchedDigest"];
+  }
+}
+
 - (NSString *)lastETag {
   return [[self instanceUserDefaults] objectForKey:kRCNUserDefaultsKeyNamelastETag];
 }

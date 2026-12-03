@@ -17,6 +17,7 @@
 #import <OCMock/OCMStubRecorder.h>
 #import <OCMock/OCMock.h>
 #import <XCTest/XCTest.h>
+#import <sqlite3.h>
 
 #import "FirebaseRemoteConfig/Sources/FIRRemoteConfigComponent.h"
 #import "FirebaseRemoteConfig/Sources/Private/FIRRemoteConfig_Private.h"
@@ -2701,6 +2702,7 @@ static NSString *UTCToLocal(NSString *utcTime) {
   XCTAssertTrue([self fetchThenActivateSecondAppAfter:nil]);
   NSDictionary *snapshot = [_configInstances[i] diagnosticSnapshot];
   XCTAssertEqualObjects(snapshot[@"initial_read_finished"], @YES);
+  XCTAssertEqualObjects(snapshot[@"fetched_digest_matches_last_response"], @YES);
   XCTAssertEqualObjects(snapshot[@"fetched_digest"], snapshot[@"active_digest"]);
   XCTAssertEqual([snapshot[@"fetched_digest"] length], 64U);
   XCTAssertEqualObjects(snapshot[@"fetched_count"], snapshot[@"active_count"]);
@@ -2708,12 +2710,151 @@ static NSString *UTCToLocal(NSString *utcTime) {
   XCTAssertFalse([[snapshot description] containsString:@"value1-2"]);
 }
 
+- (RCNConfigContent *)reloadContentWithManager:(RCNConfigDBManager *)manager {
+  RCNConfigContent *cold = [[RCNConfigContent alloc] initWithDBManager:manager];
+  // The initial read runs after any earlier writes on the database queue.
+  XCTAssertNotNil(cold.activeConfig);
+  return cold;
+}
+
+- (void)saveValue:(NSString *)value inContent:(RCNConfigContent *)content {
+  [content updateConfigContentWithResponse:@{@"state" : @"UPDATE", @"entries" : @{@"key" : value}}
+                              forNamespace:_fullyQualifiedNamespace
+                                      eTag:@"same"];
+  [content copyFromDictionary:content.fetchedConfig
+                     toSource:RCNDBSourceActive
+                 forNamespace:_fullyQualifiedNamespace];
+}
+
+- (NSString *)requestETagForContent:(RCNConfigContent *)content {
+  RCNConfigFetch *fetch = [[RCNConfigFetch alloc] initWithContent:content
+                                                        DBManager:_DBManager
+                                                         settings:_settings
+                                                        analytics:nil
+                                                       experiment:_experimentMock
+                                                            queue:_queue
+                                                        namespace:_fullyQualifiedNamespace
+                                                          options:[self secondAppOptions]];
+  NSURLSessionDataTask *task =
+      [fetch URLSessionDataTaskWithContent:[NSData data]
+                           fetchTypeHeader:@"Base/1"
+                         completionHandler:^(NSData *data, NSURLResponse *response, NSError *error){
+                         }];
+  return [task.originalRequest valueForHTTPHeaderField:@"If-None-Match"];
+}
+
+- (void)checkExistingSchemaUpgradeWithWriter:(BOOL)locked {
+  RCNConfigContent *content = [self reloadContentWithManager:_DBManager];
+  [self saveValue:@"previous" inContent:content];
+  XCTAssertEqualObjects(
+      [[self reloadContentWithManager:_DBManager].activeConfig[_fullyQualifiedNamespace][@"key"]
+          stringValue],
+      @"previous");
+  sqlite3 *writer = NULL;
+  XCTAssertEqual(sqlite3_open(_DBPath.UTF8String, &writer), SQLITE_OK);
+  // Exercise the schema used before persisted validators were introduced.
+  XCTAssertEqual(
+      sqlite3_exec(writer,
+                   "DROP TRIGGER IF EXISTS invalidate_fetched_delete; DROP TRIGGER IF EXISTS "
+                   "invalidate_fetched_insert; DROP TABLE IF EXISTS fetched_validators",
+                   NULL, NULL, NULL),
+      SQLITE_OK);
+  if (locked) XCTAssertEqual(sqlite3_exec(writer, "BEGIN IMMEDIATE", NULL, NULL, NULL), SQLITE_OK);
+  RCNConfigContent *cold = [self reloadContentWithManager:[[RCNConfigDBManager alloc] init]];
+  XCTAssertEqualObjects([cold.activeConfig[_fullyQualifiedNamespace][@"key"] stringValue],
+                        @"previous");
+  if (locked) XCTAssertEqual(sqlite3_exec(writer, "ROLLBACK", NULL, NULL, NULL), SQLITE_OK);
+  sqlite3_close(writer);
+}
+
+- (void)testLockedExistingDatabasePreservesActiveConfig {
+  [self checkExistingSchemaUpgradeWithWriter:YES];
+}
+
+- (void)testExclusiveLockDuringOpenPreservesTheFile {
+  RCNConfigContent *content = [self reloadContentWithManager:_DBManager];
+  [self saveValue:@"previous" inContent:content];
+  [_DBManager waitForDatabaseOperationQueue];
+  sqlite3 *writer = NULL;
+  XCTAssertEqual(sqlite3_open(_DBPath.UTF8String, &writer), SQLITE_OK);
+  XCTAssertEqual(sqlite3_exec(writer, "BEGIN EXCLUSIVE", NULL, NULL, NULL), SQLITE_OK);
+  RCNConfigDBManager *manager = [[RCNConfigDBManager alloc] init];
+  [manager waitForDatabaseOperationQueue];
+  XCTAssertEqual(sqlite3_exec(writer, "ROLLBACK", NULL, NULL, NULL), SQLITE_OK);
+  sqlite3_close(writer);
+  RCNConfigContent *cold = [self reloadContentWithManager:[[RCNConfigDBManager alloc] init]];
+  XCTAssertEqualObjects([cold.activeConfig[_fullyQualifiedNamespace][@"key"] stringValue],
+                        @"previous");
+}
+
+- (void)testUnlockedExistingDatabasePreservesActiveConfig {
+  [self checkExistingSchemaUpgradeWithWriter:NO];
+}
+
+- (void)checkSameETagReplacementWithWriter:(BOOL)locked {
+  _settings.lastETag = @"same";
+  RCNConfigContent *content = [self reloadContentWithManager:_DBManager];
+  [self saveValue:@"old" inContent:content];
+  XCTAssertEqualObjects(
+      [[self reloadContentWithManager:_DBManager].activeConfig[_fullyQualifiedNamespace][@"key"]
+          stringValue],
+      @"old");
+  sqlite3 *writer = NULL;
+  XCTAssertEqual(sqlite3_open(_DBPath.UTF8String, &writer), SQLITE_OK);
+  if (locked) XCTAssertEqual(sqlite3_exec(writer, "BEGIN IMMEDIATE", NULL, NULL, NULL), SQLITE_OK);
+  [self saveValue:@"new" inContent:content];
+  XCTAssertEqualObjects([content.activeConfig[_fullyQualifiedNamespace][@"key"] stringValue],
+                        @"new");
+  RCNConfigContent *cold = [self reloadContentWithManager:_DBManager];
+  if (locked) XCTAssertEqual(sqlite3_exec(writer, "ROLLBACK", NULL, NULL, NULL), SQLITE_OK);
+  sqlite3_close(writer);
+  XCTAssertEqualObjects([cold.activeConfig[_fullyQualifiedNamespace][@"key"] stringValue],
+                        locked ? @"old" : @"new");
+  XCTAssertNil([self requestETagForContent:cold]);
+  [self saveValue:@"new" inContent:cold];
+  XCTAssertEqualObjects([self requestETagForContent:cold], @"same");
+  XCTAssertEqualObjects(
+      [[self reloadContentWithManager:_DBManager].activeConfig[_fullyQualifiedNamespace][@"key"]
+          stringValue],
+      @"new");
+}
+
+- (void)testFailedSameETagReplacementRecoversAfterRestart {
+  [self checkSameETagReplacementWithWriter:YES];
+}
+
+- (void)testSuccessfulSameETagReplacementSurvivesRestart {
+  [self checkSameETagReplacementWithWriter:NO];
+}
+
+- (void)testPendingFetchCanActivateAfterRestartWithoutNetwork {
+  BOOL changed = [self fetchThenActivateSecondAppAfter:^{
+    RCNConfigContent *cold = [self reloadContentWithManager:self->_DBManager];
+    [self->_configInstances[RCNTestRCInstanceSecondApp] setValue:cold forKey:@"configContent"];
+  }];
+  XCTAssertTrue(changed);
+  XCTAssertEqualObjects(_configInstances[RCNTestRCInstanceSecondApp][@"key1-2"].stringValue,
+                        @"value1-2");
+}
+
+- (void)testRestoredRowsFromDifferentFullResponseCannotActivateOffline {
+  BOOL changed = [self fetchThenActivateSecondAppAfter:^{
+    RCNConfigContent *old = [self reloadContentWithManager:self->_DBManager];
+    [old updateConfigContentWithResponse:@{
+      @"state" : @"UPDATE",
+      @"entries" : @{@"key" : @"old"}
+    }
+                            forNamespace:self->_fullyQualifiedNamespace];
+    RCNConfigContent *cold = [self reloadContentWithManager:self->_DBManager];
+    [self->_configInstances[RCNTestRCInstanceSecondApp] setValue:cold forKey:@"configContent"];
+  }];
+  XCTAssertFalse(changed);
+}
+
 - (void)testUnverifiedPersistedRowsCannotActivateAfterClockCorrection {
   BOOL changed = [self fetchThenActivateSecondAppAfter:^{
-    RCNConfigFetch *fetch =
-        [self->_configInstances[RCNTestRCInstanceSecondApp] valueForKey:@"_configFetch"];
-    // Simulate restart with rows surviving from a different fetch than the metadata.
-    [fetch setValue:@NO forKey:@"receivedFullTemplate"];
+    RCNConfigContent *cold = [[RCNConfigContent alloc] initWithDBManager:self->_DBManager];
+    [self->_configInstances[RCNTestRCInstanceSecondApp] setValue:cold forKey:@"configContent"];
     self->_settings.lastETag = @"different";
     self->_settings.lastApplyTimeInterval = [[NSDate date] timeIntervalSince1970] + 3600;
   }];

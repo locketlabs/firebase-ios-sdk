@@ -74,6 +74,8 @@
 @property(nonatomic, readwrite, assign) NSTimeInterval lastSetDefaultsTimeInterval;
 /// The latest eTag value stored from the last successful response.
 @property(nonatomic, readwrite, assign) NSString *lastETag;
+/// Fingerprint of the last full parameter map accepted from the server.
+@property(nonatomic, copy) NSString *lastFetchedDigest;
 /// The timestamp of the last eTag update.
 @property(nonatomic, readwrite, assign) NSTimeInterval lastETagUpdateTime;
 /// Last fetched template version.
@@ -143,7 +145,7 @@
 - (void)updateLastActiveTemplateVersion;
 
 /// Whether a fetch result was saved since the last activation, allowing for clock correction.
-- (BOOL)shouldActivateFetchedConfig;
+- (BOOL)shouldActivateFetchedConfigAfterFullResponse:(BOOL)receivedFullResponse;
 
 /// Returns the difference between the Realtime backoff end time and the current time in a
 /// NSTimeInterval format.

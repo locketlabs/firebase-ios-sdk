@@ -622,13 +622,15 @@ static NSInteger const kRCNFetchResponseHTTPStatusCodeGatewayTimeout = 504;
         strongSelf->_responseState =
             state && [knownStates containsObject:state] ? [state copy] : @"unknown";
         // Update config content to cache and DB.
-        [strongSelf->_content updateConfigContentWithResponse:fetchedConfig
-                                                 forNamespace:strongSelf->_FIRNamespace
-                                                         eTag:latestETag];
-        if ([state isEqualToString:RCNFetchResponseKeyStateUpdate] ||
-            [state isEqualToString:RCNFetchResponseKeyStateEmptyConfig] ||
-            [state isEqualToString:RCNFetchResponseKeyStateNoTemplate]) {
-          strongSelf->_receivedFullTemplate = YES;
+        NSString *digest =
+            [strongSelf->_content updateConfigContentWithResponse:fetchedConfig
+                                                     forNamespace:strongSelf->_FIRNamespace
+                                                             eTag:latestETag];
+        if (digest) {
+          // Record the accepted content before advancing the activation timestamp. A repeated
+          // ETag can describe a different response, and a NO_CHANGE delivers no content.
+          strongSelf->_settings.lastFetchedDigest = digest;
+          strongSelf->_settings.lastETag = latestETag;
         }
         // Update experiments only for 3p namespace
         NSString *namespace = [strongSelf->_FIRNamespace
@@ -650,14 +652,6 @@ static NSInteger const kRCNFetchResponseHTTPStatusCodeGatewayTimeout = 504;
                     @"Empty response with no fetched config.");
       }
 
-      // An authoritative replacement must be activatable even when its validator is unchanged.
-      // A no-change response carries no content and cannot advance the activation timestamp.
-      NSString *state = fetchedConfig[RCNFetchResponseKeyState];
-      if ([state isEqualToString:RCNFetchResponseKeyStateUpdate] ||
-          [state isEqualToString:RCNFetchResponseKeyStateEmptyConfig] ||
-          [state isEqualToString:RCNFetchResponseKeyStateNoTemplate]) {
-        strongSelf->_settings.lastETag = latestETag;
-      }
       // Compute config update after successful fetch
       NSString *templateVersionNumber;
       @synchronized(strongSelf) {
@@ -744,14 +738,10 @@ static NSInteger const kRCNFetchResponseHTTPStatusCodeGatewayTimeout = 504;
   [URLRequest setValue:@"gzip" forHTTPHeaderField:kContentEncodingHeaderName];
   [URLRequest setValue:@"gzip" forHTTPHeaderField:kAcceptEncodingHeaderName];
   [URLRequest setValue:fetchTypeHeader forHTTPHeaderField:kFetchTypeHeaderName];
-  // Set the eTag from the last successful fetch, if available. Skip it when there is
-  // no fetched config locally (e.g. after a device restore the DB can be empty while
-  // the ETag survives in user defaults), so the server returns the full template (#15764).
-  NSDictionary *fetchedForNamespace = _content.fetchedConfig[_FIRNamespace];
+  // The first network fetch after a restart must establish which values this ETag identifies.
   NSString *eTag = _settings.lastETag;
-  // If activation metadata survived a failed active-table write, a no-change response would
-  // otherwise preserve stale active rows. A full response makes the new values activatable.
-  if (fetchedForNamespace && [_content hasFetchedValidator:eTag forNamespace:_FIRNamespace] &&
+  if (eTag.length && [eTag isEqualToString:[_content responseETagForNamespace:_FIRNamespace]] &&
+      _content.fetchedConfig[_FIRNamespace] &&
       [_content activeValuesMatchFetchedForNamespace:_FIRNamespace]) {
     [URLRequest setValue:eTag forHTTPHeaderField:kIfNoneMatchETagHeaderName];
   }

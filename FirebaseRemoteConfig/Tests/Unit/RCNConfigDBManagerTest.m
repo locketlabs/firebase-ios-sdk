@@ -968,6 +968,29 @@
 }
 
 /// Loads the main tables synchronously and returns {fetched, active}.
+- (NSInteger)duplicateMainTableRowCountWithNamespace:(NSString *)ns
+                                    bundleIdentifier:(NSString *)bundle
+                                          fromSource:(RCNDBSource)source {
+  // Each caller has already waited for preceding writes on the SDK database queue.
+  NSString *table = source == RCNDBSourceActive ? @"main_active" : @"main";
+  NSString *sql = [NSString stringWithFormat:@"SELECT COUNT(*) - COUNT(DISTINCT key) FROM %@ WHERE "
+                                             @"bundle_identifier = ? AND namespace = ?",
+                                             table];
+  sqlite3 *db = NULL;
+  sqlite3_stmt *statement = NULL;
+  NSInteger result = -1;
+  if (sqlite3_open_v2(_DBPath.UTF8String, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+      sqlite3_prepare_v2(db, sql.UTF8String, -1, &statement, NULL) == SQLITE_OK &&
+      sqlite3_bind_text(statement, 1, bundle.UTF8String, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+      sqlite3_bind_text(statement, 2, ns.UTF8String, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+      sqlite3_step(statement) == SQLITE_ROW) {
+    result = sqlite3_column_int64(statement, 0);
+  }
+  sqlite3_finalize(statement);
+  sqlite3_close(db);
+  return result;
+}
+
 - (NSArray<NSDictionary *> *)loadFetchedAndActiveConfig {
   XCTestExpectation *loaded = [self expectationWithDescription:@"load main tables"];
   __block NSDictionary *fetched;
@@ -1031,34 +1054,10 @@
   XCTAssertEqualObjects([fetched[namespace_p][@"key2"] stringValue], @"added");
   XCTAssertNil(fetched[namespace_p][@"removedKey"]);
   XCTAssertEqualObjects([fetched[otherNamespace][@"key1"] stringValue], @"other");
-  XCTAssertEqual([_DBManager duplicateMainTableRowCountWithNamespace:namespace_p
-                                                    bundleIdentifier:bundleIdentifier
-                                                          fromSource:RCNDBSourceFetched],
+  XCTAssertEqual([self duplicateMainTableRowCountWithNamespace:namespace_p
+                                              bundleIdentifier:bundleIdentifier
+                                                    fromSource:RCNDBSourceFetched],
                  0);
-}
-
-- (void)testFetchedValidatorCommitsWithRowsAndIsInvalidatedByLegacyWrites {
-  NSString *bundle = [NSBundle mainBundle].bundleIdentifier;
-  NSString *ns = @"validator_namespace";
-  NSArray *row = @[ bundle, ns, @"key", [self dataFromString:@"old"] ];
-  [_DBManager replaceMainTableRowsWithNamespace:ns
-                               bundleIdentifier:bundle
-                                           rows:@[ row ]
-                                     fromSource:RCNDBSourceFetched
-                                           eTag:@"one"
-                              completionHandler:nil];
-  XCTAssertTrue([_DBManager hasFetchedValidator:@"one" bundleIdentifier:bundle namespace:ns]);
-  [_DBManager replaceMainTableRowsWithNamespace:ns
-                               bundleIdentifier:bundle
-                                           rows:@[ @[ bundle, ns ] ]
-                                     fromSource:RCNDBSourceFetched
-                                           eTag:@"two"
-                              completionHandler:nil];
-  XCTAssertTrue([_DBManager hasFetchedValidator:@"one" bundleIdentifier:bundle namespace:ns]);
-  XCTAssertFalse([_DBManager hasFetchedValidator:@"two" bundleIdentifier:bundle namespace:ns]);
-  XCTAssertEqualObjects([[self loadFetchedAndActiveConfig][0][ns][@"key"] stringValue], @"old");
-  [_DBManager insertMainTableWithValues:row fromSource:RCNDBSourceFetched completionHandler:nil];
-  XCTAssertFalse([_DBManager hasFetchedValidator:@"one" bundleIdentifier:bundle namespace:ns]);
 }
 
 - (void)testFailedReplaceRollsBackAndKeepsPreviousRows {
@@ -1092,9 +1091,9 @@
   NSDictionary *active = [self loadFetchedAndActiveConfig][1];
   XCTAssertEqual([active[namespace_p] count], 1U);
   XCTAssertEqualObjects([active[namespace_p][@"key1"] stringValue], @"kept");
-  XCTAssertEqual([_DBManager duplicateMainTableRowCountWithNamespace:namespace_p
-                                                    bundleIdentifier:bundleIdentifier
-                                                          fromSource:RCNDBSourceActive],
+  XCTAssertEqual([self duplicateMainTableRowCountWithNamespace:namespace_p
+                                              bundleIdentifier:bundleIdentifier
+                                                    fromSource:RCNDBSourceActive],
                  0);
 
   // The database is still usable after the rollback.
@@ -1139,17 +1138,17 @@
     XCTAssertEqualObjects([config[namespace_p][@"key1"] stringValue], @"newest");
     XCTAssertEqualObjects([config[namespace_p][@"unique"] stringValue], @"only");
   }
-  XCTAssertEqual([_DBManager duplicateMainTableRowCountWithNamespace:namespace_p
-                                                    bundleIdentifier:bundleIdentifier
-                                                          fromSource:RCNDBSourceFetched],
+  XCTAssertEqual([self duplicateMainTableRowCountWithNamespace:namespace_p
+                                              bundleIdentifier:bundleIdentifier
+                                                    fromSource:RCNDBSourceFetched],
                  2);
-  XCTAssertEqual([_DBManager duplicateMainTableRowCountWithNamespace:namespace_p
-                                                    bundleIdentifier:bundleIdentifier
-                                                          fromSource:RCNDBSourceActive],
+  XCTAssertEqual([self duplicateMainTableRowCountWithNamespace:namespace_p
+                                              bundleIdentifier:bundleIdentifier
+                                                    fromSource:RCNDBSourceActive],
                  2);
-  XCTAssertEqual([_DBManager duplicateMainTableRowCountWithNamespace:@"missing_namespace"
-                                                    bundleIdentifier:bundleIdentifier
-                                                          fromSource:RCNDBSourceActive],
+  XCTAssertEqual([self duplicateMainTableRowCountWithNamespace:@"missing_namespace"
+                                              bundleIdentifier:bundleIdentifier
+                                                    fromSource:RCNDBSourceActive],
                  0);
 
   XCTestExpectation *replaced = [self expectationWithDescription:@"replace"];
@@ -1165,9 +1164,9 @@
                                 [replaced fulfill];
                               }];
   [self waitForExpectations:@[ replaced ] timeout:_expectionTimeout];
-  XCTAssertEqual([_DBManager duplicateMainTableRowCountWithNamespace:namespace_p
-                                                    bundleIdentifier:bundleIdentifier
-                                                          fromSource:RCNDBSourceActive],
+  XCTAssertEqual([self duplicateMainTableRowCountWithNamespace:namespace_p
+                                              bundleIdentifier:bundleIdentifier
+                                                    fromSource:RCNDBSourceActive],
                  0);
 }
 

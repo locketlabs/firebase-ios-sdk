@@ -4,7 +4,7 @@
   upgrading. (#15764)
 - [fixed] Replace each namespace's parameter rows atomically. A previously applied fetch
   cannot replace the active configuration solely because its version metadata differs.
-- [fixed] Only send a conditional fetch when its validator matches the persisted parameter rows.
+- [fixed] Revalidate cached parameters on the first network fetch after a restart.
 - [fixed] The realtime stream stays closed after a background launch until foreground entry. (#15737)
 - [added] Read-only fetch and activation diagnostics for a namespace.
 

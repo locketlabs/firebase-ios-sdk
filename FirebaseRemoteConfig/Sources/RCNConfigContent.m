@@ -29,12 +29,15 @@
 
 static NSString *const kAffectedParameterKeys = @"affectedParameterKeys";
 
+static NSString *RCNContentDigest(NSDictionary<NSString *, FIRRemoteConfigValue *> *values);
+
 @implementation RCNConfigContent {
   /// Active config data that is currently used.
   NSMutableDictionary *_activeConfig;
   /// Pending config (aka Fetched config) data that is latest data from server that might or might
   /// not be applied.
   NSMutableDictionary *_fetchedConfig;
+  NSMutableDictionary<NSString *, NSString *> *_responseETags;
   /// Default config provided by user.
   NSMutableDictionary *_defaultConfig;
   /// Active Personalization metadata that is currently used.
@@ -85,6 +88,7 @@ const NSTimeInterval kDatabaseLoadTimeoutSecs = 30.0;
   if (self) {
     _activeConfig = [[NSMutableDictionary alloc] init];
     _fetchedConfig = [[NSMutableDictionary alloc] init];
+    _responseETags = [[NSMutableDictionary alloc] init];
     _defaultConfig = [[NSMutableDictionary alloc] init];
     _activePersonalization = [[NSDictionary alloc] init];
     _fetchedPersonalization = [[NSDictionary alloc] init];
@@ -131,6 +135,7 @@ const NSTimeInterval kDatabaseLoadTimeoutSecs = 30.0;
                              NSDictionary *defaultConfig, NSDictionary *rolloutMetadata) {
                            @synchronized(self) {
                              self->_fetchedConfig = [fetchedConfig mutableCopy];
+                             [self->_responseETags removeAllObjects];
                              self->_activeConfig = [activeConfig mutableCopy];
                              self->_defaultConfig = [defaultConfig mutableCopy];
                              self->_fetchedRolloutMetadata =
@@ -271,15 +276,15 @@ const NSTimeInterval kDatabaseLoadTimeoutSecs = 30.0;
   }
 }
 
-- (BOOL)hasFetchedValidator:(NSString *)eTag forNamespace:(NSString *)FIRNamespace {
-  return [_DBManager hasFetchedValidator:eTag
-                        bundleIdentifier:_bundleIdentifier
-                               namespace:FIRNamespace];
+- (NSString *)responseETagForNamespace:(NSString *)FIRNamespace {
+  @synchronized(self) {
+    return _responseETags[FIRNamespace];
+  }
 }
 
-- (void)updateConfigContentWithResponse:(NSDictionary *)response
-                           forNamespace:(NSString *)currentNamespace
-                                   eTag:(NSString *)eTag {
+- (NSString *)updateConfigContentWithResponse:(NSDictionary *)response
+                                 forNamespace:(NSString *)currentNamespace
+                                         eTag:(NSString *)eTag {
   // Make sure database load has completed.
   [self checkAndWaitForInitialDatabaseLoad];
   NSString *state = response[RCNFetchResponseKeyState];
@@ -287,7 +292,7 @@ const NSTimeInterval kDatabaseLoadTimeoutSecs = 30.0;
   if (![state isKindOfClass:[NSString class]]) {
     FIRLogError(kFIRLoggerRemoteConfig, @"I-RCN000049",
                 @"State field in fetch response is missing or not a string.");
-    return;
+    return nil;
   }
   FIRLogDebug(kFIRLoggerRemoteConfig, @"I-RCN000059",
               @"Updating config content from Response for namespace:%@ with state: %@",
@@ -295,30 +300,32 @@ const NSTimeInterval kDatabaseLoadTimeoutSecs = 30.0;
 
   if ([state isEqualToString:RCNFetchResponseKeyStateNoChange]) {
     [self handleNoChangeStateForConfigNamespace:currentNamespace];
-    return;
+    return nil;
   }
 
   /// Handle empty config state
   if ([state isEqualToString:RCNFetchResponseKeyStateEmptyConfig]) {
     [self handleEmptyConfigStateForConfigNamespace:currentNamespace eTag:eTag];
-    return;
+    return RCNContentDigest(@{});
   }
 
   /// Handle no template state.
   if ([state isEqualToString:RCNFetchResponseKeyStateNoTemplate]) {
-    [self handleNoTemplateStateForConfigNamespace:currentNamespace];
-    return;
+    [self handleNoTemplateStateForConfigNamespace:currentNamespace eTag:eTag];
+    return RCNContentDigest(@{});
   }
 
   /// Handle update state
   if ([state isEqualToString:RCNFetchResponseKeyStateUpdate]) {
-    [self handleUpdateStateForConfigNamespace:currentNamespace
-                                  withEntries:response[RCNFetchResponseKeyEntries]
-                                         eTag:eTag];
+    NSString *digest =
+        [self handleUpdateStateForConfigNamespace:currentNamespace
+                                      withEntries:response[RCNFetchResponseKeyEntries]
+                                             eTag:eTag];
     [self handleUpdatePersonalization:response[RCNFetchResponseKeyPersonalizationMetadata]];
     [self handleUpdateRolloutFetchedMetadata:response[RCNFetchResponseKeyRolloutMetadata]];
-    return;
+    return digest;
   }
+  return nil;
 }
 
 - (void)activatePersonalization {
@@ -349,34 +356,28 @@ const NSTimeInterval kDatabaseLoadTimeoutSecs = 30.0;
 
 - (void)handleEmptyConfigStateForConfigNamespace:(NSString *)currentNamespace
                                             eTag:(NSString *)eTag {
-  if (_fetchedConfig[currentNamespace]) {
-    [_fetchedConfig[currentNamespace] removeAllObjects];
-  } else {
-    // If namespace has empty status and it doesn't exist in _fetchedConfig, we will
-    // still add an entry for that namespace. Even if it will not be persisted in database.
-    // TODO: Add generics for all collection types.
+  @synchronized(self) {
     _fetchedConfig[currentNamespace] = [[NSMutableDictionary alloc] init];
+    _responseETags[currentNamespace] = [eTag copy] ?: @"";
   }
-  [_DBManager replaceMainTableRowsWithNamespace:currentNamespace
-                               bundleIdentifier:_bundleIdentifier
-                                           rows:@[]
-                                     fromSource:RCNDBSourceFetched
-                                           eTag:eTag
-                              completionHandler:nil];
+  [_DBManager deleteRecordFromMainTableWithNamespace:currentNamespace
+                                    bundleIdentifier:_bundleIdentifier
+                                          fromSource:RCNDBSourceFetched];
 }
 
-- (void)handleNoTemplateStateForConfigNamespace:(NSString *)currentNamespace {
-  // Remove the namespace.
-  [_fetchedConfig removeObjectForKey:currentNamespace];
-  [_DBManager replaceMainTableRowsWithNamespace:currentNamespace
-                               bundleIdentifier:_bundleIdentifier
-                                           rows:@[]
-                                     fromSource:RCNDBSourceFetched
-                              completionHandler:nil];
+- (void)handleNoTemplateStateForConfigNamespace:(NSString *)currentNamespace eTag:(NSString *)eTag {
+  @synchronized(self) {
+    [_fetchedConfig removeObjectForKey:currentNamespace];
+    _responseETags[currentNamespace] = [eTag copy] ?: @"";
+  }
+  [_DBManager deleteRecordFromMainTableWithNamespace:currentNamespace
+                                    bundleIdentifier:_bundleIdentifier
+                                          fromSource:RCNDBSourceFetched];
 }
-- (void)handleUpdateStateForConfigNamespace:(NSString *)currentNamespace
-                                withEntries:(NSDictionary *)entries
-                                       eTag:(NSString *)eTag {
+
+- (NSString *)handleUpdateStateForConfigNamespace:(NSString *)currentNamespace
+                                      withEntries:(NSDictionary *)entries
+                                             eTag:(NSString *)eTag {
   FIRLogDebug(kFIRLoggerRemoteConfig, @"I-RCN000058", @"Update config in DB for namespace:%@",
               currentNamespace);
   // A missing `entries` is a valid empty config; only a present value with the wrong type is
@@ -384,13 +385,15 @@ const NSTimeInterval kDatabaseLoadTimeoutSecs = 30.0;
   if (entries && ![entries isKindOfClass:[NSDictionary class]]) {
     FIRLogError(kFIRLoggerRemoteConfig, @"I-RCN000079",
                 @"Entries field in fetch response is not a dictionary. Update dropped.");
-    return;
+    return nil;
   }
   // The namespace's rows are replaced in one transaction once all values are collected, so an
   // interrupted write can't leave a partial or duplicated config in the database.
   NSMutableArray<NSArray *> *rows = [[NSMutableArray alloc] init];
 
+  NSString *digest;
   @synchronized(self) {
+    _responseETags[currentNamespace] = [eTag copy] ?: @"";
     if ([_fetchedConfig objectForKey:currentNamespace]) {
       [_fetchedConfig[currentNamespace] removeAllObjects];
     } else {
@@ -413,13 +416,14 @@ const NSTimeInterval kDatabaseLoadTimeoutSecs = 30.0;
           [[FIRRemoteConfigValue alloc] initWithData:valueData source:FIRRemoteConfigSourceRemote];
       [rows addObject:@[ _bundleIdentifier, currentNamespace, key, valueData ]];
     }
+    digest = RCNContentDigest(_fetchedConfig[currentNamespace] ?: @{});
   }
   [_DBManager replaceMainTableRowsWithNamespace:currentNamespace
                                bundleIdentifier:_bundleIdentifier
                                            rows:rows
                                      fromSource:RCNDBSourceFetched
-                                           eTag:eTag
                               completionHandler:nil];
+  return digest;
 }
 
 - (void)handleUpdatePersonalization:(NSDictionary *)metadata {
@@ -477,6 +481,14 @@ static NSString *RCNContentDigest(NSDictionary<NSString *, FIRRemoteConfigValue 
     [result appendFormat:@"%02x", digest[i]];
   }
   return result;
+}
+
+- (NSString *)fetchedDigestForNamespace:(NSString *)FIRNamespace {
+  // An empty response and no persisted rows both represent an empty parameter map.
+  if (![self checkAndWaitForInitialDatabaseLoad]) return nil;
+  @synchronized(self) {
+    return _fetchedConfig ? RCNContentDigest(_fetchedConfig[FIRNamespace] ?: @{}) : nil;
+  }
 }
 
 - (NSDictionary<NSString *, id> *)diagnosticsForNamespace:(NSString *)FIRNamespace {

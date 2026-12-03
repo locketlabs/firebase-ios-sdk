@@ -425,12 +425,14 @@ typedef void (^FIRRemoteConfigActivateChangeCompletion)(BOOL changed, NSError *_
     }
     // Check if the last fetched config has already been activated. Fetches with no data change are
     // ignored.
-    // Until this process has accepted a full response, apply only a verified persisted fetch.
-    // A clock correction or interrupted write can leave newer timestamps beside old rows.
-    if (![strongSelf->_settings shouldActivateFetchedConfig] ||
-        (!strongSelf->_configFetch.receivedFullTemplate &&
-         ![strongSelf->_configContent hasFetchedValidator:strongSelf->_settings.lastETag
-                                             forNamespace:strongSelf->_FIRNamespace])) {
+    BOOL receivedFullResponse =
+        [strongSelf->_configContent responseETagForNamespace:strongSelf->_FIRNamespace] != nil;
+    if (![strongSelf->_settings
+            shouldActivateFetchedConfigAfterFullResponse:receivedFullResponse] ||
+        (!receivedFullResponse &&
+         ![strongSelf->_settings.lastFetchedDigest
+             isEqualToString:[strongSelf->_configContent
+                                 fetchedDigestForNamespace:strongSelf->_FIRNamespace]])) {
       FIRLogDebug(kFIRLoggerRemoteConfig, @"I-RCN000069",
                   @"Most recently fetched config is already activated.");
       if (completion) {
@@ -608,6 +610,15 @@ static NSString *RCNDiagnosticVersion(NSString *version) {
   dispatch_sync(_queue, ^{
     NSMutableDictionary *state =
         [[self->_configContent diagnosticsForNamespace:self->_FIRNamespace] mutableCopy];
+    NSString *acceptedDigest = self->_settings.lastFetchedDigest;
+    if (acceptedDigest.length && [state[@"initial_read_finished"] boolValue]) {
+      NSString *fetchedDigest = state[@"fetched_digest"];
+      if ([fetchedDigest isEqualToString:@"absent"]) {
+        fetchedDigest = [self->_configContent fetchedDigestForNamespace:self->_FIRNamespace];
+      }
+      state[@"fetched_digest_matches_last_response"] =
+          @([acceptedDigest isEqualToString:fetchedDigest]);
+    }
     [state addEntriesFromDictionary:@{
       @"active_template_version" : RCNDiagnosticVersion(self->_settings.lastActiveTemplateVersion),
       @"fetched_template_version" :
@@ -616,9 +627,8 @@ static NSString *RCNDiagnosticVersion(NSString *version) {
       @"last_etag_update_time" : @(self->_settings.lastETagUpdateTime),
       @"last_fetch_time" : @(self->_settings.lastFetchTimeInterval),
       @"has_etag" : @(self->_settings.lastETag.length > 0),
-      @"stored_etag_matches" : @([self->_configContent hasFetchedValidator:self->_settings.lastETag
-                                                              forNamespace:self->_FIRNamespace]),
-      @"received_full_template" : @(self->_configFetch.receivedFullTemplate),
+      @"received_full_template" :
+          @([self->_configContent responseETagForNamespace:self->_FIRNamespace] != nil),
       @"response_was_conditional" : @(self->_configFetch.responseWasConditional),
       @"response_sequence" : @(self->_configFetch.responseSequence),
       @"response_status" : @(self->_configFetch.responseStatus),
